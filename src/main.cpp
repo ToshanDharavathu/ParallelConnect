@@ -31,6 +31,24 @@ public:
     int root(int x){for(;;){int y=p[x].load();if(y==x)return x;int z=p[y].load();p[x].compare_exchange_strong(y,z);x=z;}}
     void join(int a,int b){for(;;){a=root(a);b=root(b);if(a==b)return;int hi=std::max(a,b),lo=std::min(a,b),expected=hi;if(p[hi].compare_exchange_strong(expected,lo))return;}}
 };
+// Root locks protect union updates; atomic parents permit concurrent traversal.
+class FineLocked {
+    std::vector<std::atomic<int>> p;
+    std::vector<std::mutex> locks;
+public:
+    explicit FineLocked(int n):p(n),locks(n){for(int i=0;i<n;++i)p[i].store(i);}
+    int root(int x){for(;;){int y=p[x].load();if(y==x)return x;int z=p[y].load();p[x].compare_exchange_strong(y,z);x=z;}}
+    void join(int a,int b){
+        for(;;){
+            int x=root(a),y=root(b);
+            if(x==y)return;
+            int lo=std::min(x,y),hi=std::max(x,y);
+            std::scoped_lock guard(locks[lo],locks[hi]);
+            if(p[lo].load()!=lo || p[hi].load()!=hi)continue;
+            p[hi].store(lo);return;
+        }
+    }
+};
 template<class D> double run(D& d,const std::vector<Edge>& edges,int threads){
     auto start=std::chrono::steady_clock::now();
     std::vector<std::thread> workers;
@@ -46,6 +64,6 @@ void experiment(int n,int m,bool clustered,bool bench){
     for(int i=0;i<m;++i){int a=rng()%n;int base=a/block*block;int b=base+rng()%std::min(block,n-base);edges.emplace_back(a,b);}
     Sequential s(n);double baseline=run(s,edges,1);std::vector<int> expected(n);for(int i=0;i<n;++i)expected[i]=s.root(i);
     if(bench)std::cout<<(clustered?"clustered":"partitioned")<<",sequential,1,"<<baseline<<'\n';
-    for(int t:{1,2,4,8}){Locked l(n);Atomic a(n);double lt=run(l,edges,t),at=run(a,edges,t);verify(l,expected);verify(a,expected);if(bench){std::cout<<(clustered?"clustered":"partitioned")<<",mutex,"<<t<<','<<lt<<'\n';std::cout<<(clustered?"clustered":"partitioned")<<",atomic,"<<t<<','<<at<<'\n';}}
+    for(int t:{1,2,4,8}){Locked l(n);Atomic a(n);FineLocked f(n);double lt=run(l,edges,t),at=run(a,edges,t);double ft=run(f,edges,t);verify(l,expected);verify(a,expected);verify(f,expected);if(bench){std::cout<<(clustered?"clustered":"partitioned")<<",mutex,"<<t<<','<<lt<<'\n';std::cout<<(clustered?"clustered":"partitioned")<<",atomic,"<<t<<','<<at<<'\n';std::cout<<(clustered?"clustered":"partitioned")<<",fine_locked,"<<t<<','<<ft<<'\n';}}
 }
 int main(int argc,char** argv){try{bool bench=argc>1&&std::string(argv[1])=="--bench";if(bench)std::cout<<"workload,implementation,threads,elapsed_ms\n";for(int rep=0;rep<(bench?5:3);++rep){experiment(bench?100000:1003,bench?500000:10000,false,bench);experiment(bench?100000:1003,bench?500000:10000,true,bench);}std::cerr<<"Partition checks passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
